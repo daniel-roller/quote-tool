@@ -85,5 +85,26 @@ def test_due_list_skips_closed_quotes(db, need):
     qt.add_followup(db, qid, "再聯絡", "追蹤中", "2027-01-10")
     assert qt.due_followups(db, "2027-01-09") == []
     assert len(qt.due_followups(db, "2027-01-10")) == 1
-    qt.add_followup(db, qid, "下單了", "成交", "2027-01-10")
+    qt.add_followup(db, qid, "不買了", "未成交", "2027-01-10")
     assert qt.due_followups(db, "2027-01-10") == []
+
+
+def test_ship_deducts_every_item_once(db, need):
+    qt.stock_in(db, 1, 5)
+    qt.stock_in(db, 2, 5)
+    qid = qt.create_quote(db, need, [(1, 2), (2, 3)])
+    qt.ship(db, qid)
+    assert (qt.stock(db, 1), qt.stock(db, 2)) == (3, 2)
+    assert qt.get_quote(db, qid)["status"] == "成交"
+    with pytest.raises(ValueError):
+        qt.ship(db, qid)
+    assert qt.stock(db, 1) == 3
+
+
+def test_ship_is_all_or_nothing(db, need):
+    qt.stock_in(db, 1, 5)
+    qid = qt.create_quote(db, need, [(1, 2), (2, 1)])  # 第二項沒有庫存
+    with pytest.raises(ValueError):
+        qt.ship(db, qid)
+    assert qt.stock(db, 1) == 5
+    assert qt.get_quote(db, qid)["status"] == "已報價"

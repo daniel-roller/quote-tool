@@ -10,7 +10,7 @@ db = qt.connect()
 qt.seed(db)
 
 st.title("客戶需求與報價工具")
-page = st.sidebar.radio("步驟", ["1 記錄需求", "2 篩選產品與報價", "3 報價單與跟進"])
+page = st.sidebar.radio("步驟", ["1 記錄需求", "2 篩選產品與報價", "3 報價單與跟進", "4 庫存"])
 if "msg" in st.session_state:
     st.success(st.session_state.pop("msg"))
 
@@ -51,17 +51,45 @@ elif page == "2 篩選產品與報價":
         st.stop()
     st.dataframe([{"料號": p["sku"], "品名": p["name"], "規格": p["spec"], "單價": p["price"]}
                   for p in matches.values()], hide_index=True, width="stretch")
-    pid = st.selectbox("選一項報價", list(matches), format_func=lambda i: matches[i]["name"])
-    discount = st.slider("折扣 %", 0, qt.MAX_DISCOUNT, 0)
-    p = matches[pid]
-    t = qt.totals([(p["price"], p["cost"], need["quantity"])], discount)
+    everything = {p["id"]: p for p in qt.stock_list(db)}
+    if st.checkbox("也加購其他類別的產品"):
+        options = list(everything)
+    else:
+        options = list(matches)
+    chosen = st.multiselect("報價品項（可多選）", options, format_func=lambda i:
+                            f"{everything[i]['name']}（庫存 {everything[i]['qty']}）")
+    items = []
+    for i in chosen:
+        default = need["quantity"] if i in matches else 1
+        qty = st.number_input(f"{everything[i]['name']} 數量", min_value=1, value=default, key=f"qty{need_id}_{i}")
+        items.append((i, int(qty)))
+    if not items:
+        st.stop()
+    discount = st.slider("整張折扣 %", 0, qt.MAX_DISCOUNT, 0)
+    t = qt.totals([(everything[i]["price"], everything[i]["cost"], n) for i, n in items], discount)
     st.metric("含稅總額", f"${t['total']:,}")
     st.caption(f"內部資訊：毛利 ${t['profit']:,}")
+    if t["total"] > need["budget"]:
+        st.warning(f"超過客戶預算 ${t['total'] - need['budget']:,}")
     if t["profit"] < 0:
         st.error("這個折扣會賠錢")
     if st.button("產生報價單"):
-        qid = qt.create_quote(db, need_id, [(pid, need["quantity"])], discount)
+        qid = qt.create_quote(db, need_id, items, discount)
         done(f"已產生報價單 Q{qid:04d}，到第 3 步下載")
+
+elif page == "4 庫存":
+    products = {p["id"]: p for p in qt.stock_list(db)}
+    for p in products.values():
+        if p["qty"] < p["safety_stock"]:
+            st.warning(f"低庫存：{p['name']} 剩 {p['qty']}")
+    st.dataframe([{"料號": p["sku"], "品名": p["name"], "庫存": p["qty"], "安全庫存": p["safety_stock"]}
+                  for p in products.values()], hide_index=True, width="stretch")
+    with st.form("restock"):
+        pid = st.selectbox("進貨產品", list(products), format_func=lambda i: products[i]["name"])
+        qty = st.number_input("進貨數量", min_value=1, step=1)
+        if st.form_submit_button("入庫"):
+            qt.stock_in(db, pid, int(qty))
+            done("已入庫")
 
 else:
     for d in qt.due_followups(db, date.today().isoformat()):
@@ -78,9 +106,18 @@ else:
     st.write(f"折扣 {q['discount']}%｜未稅 ${q['subtotal']:,}｜稅 ${q['tax']:,}｜**含稅 ${q['total']:,}**")
     st.download_button("下載給客戶的報價單 (CSV)", qt.customer_csv(q).encode("utf-8-sig"),
                        f"Q{qid:04d}.csv", "text/csv")
+    if q["status"] in ("成交", "未成交"):
+        st.info(f"這張報價已結案：{q['status']}")
+        st.stop()
+    if st.button("客戶下單：成交並出庫"):
+        try:
+            qt.ship(db, qid)
+            done("已成交，庫存已扣除")
+        except ValueError as e:
+            st.error(str(e))
     with st.form("follow", clear_on_submit=True):
         note = st.text_input("這次聯絡的內容")
-        status = st.selectbox("狀態", qt.STATUSES, index=1)
+        status = st.selectbox("狀態", qt.FOLLOWUP_STATUSES)
         next_date = st.date_input("下次跟進日", date.today() + timedelta(days=7))
         if st.form_submit_button("新增跟進紀錄"):
             try:

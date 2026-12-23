@@ -4,13 +4,19 @@ from datetime import date
 
 TAX_RATE = 5  # 營業稅 %
 MAX_DISCOUNT = 30  # 折扣上限 %
-STATUSES = ["已報價", "追蹤中", "成交", "未成交"]
+FOLLOWUP_STATUSES = ["追蹤中", "未成交"]  # 「成交」只能透過 ship()，才會扣庫存
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS products (
     id INTEGER PRIMARY KEY, sku TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
     category TEXT NOT NULL, spec TEXT NOT NULL,
-    price INTEGER NOT NULL CHECK (price > 0), cost INTEGER NOT NULL CHECK (cost > 0)
+    price INTEGER NOT NULL CHECK (price > 0), cost INTEGER NOT NULL CHECK (cost > 0),
+    safety_stock INTEGER NOT NULL DEFAULT 0
+);
+-- 庫存和報價共用同一張產品表；庫存量由進出紀錄加總
+CREATE TABLE IF NOT EXISTS movements (
+    id INTEGER PRIMARY KEY, product_id INTEGER NOT NULL REFERENCES products(id),
+    change INTEGER NOT NULL, reason TEXT NOT NULL, created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS needs (
     id INTEGER PRIMARY KEY, customer TEXT NOT NULL, category TEXT NOT NULL,
@@ -156,8 +162,10 @@ def _cell(text):
 def add_followup(db, quote_id, note, status, next_date=None):
     if not note.strip():
         raise ValueError("跟進內容不能空白")
-    if status not in STATUSES:
+    if status not in FOLLOWUP_STATUSES:
         raise ValueError("狀態不正確")
+    if get_quote(db, quote_id)["status"] == "成交":
+        raise ValueError("這張報價已經成交出庫")
     with db:
         db.execute("INSERT INTO followups (quote_id, note, next_date, created_at) VALUES (?,?,?,?)",
                    (quote_id, note.strip(), next_date, date.today().isoformat()))
@@ -182,6 +190,41 @@ def due_followups(db, today):
     """, (today,)))
 
 
+def stock(db, product_id):
+    return db.execute("SELECT COALESCE(SUM(change), 0) FROM movements WHERE product_id = ?",
+                      (product_id,)).fetchone()[0]
+
+
+def stock_in(db, product_id, qty, reason="進貨"):
+    if qty <= 0:
+        raise ValueError("數量必須大於 0")
+    with db:
+        db.execute("INSERT INTO movements (product_id, change, reason, created_at) VALUES (?,?,?,?)",
+                   (product_id, qty, reason, date.today().isoformat()))
+
+
+def stock_list(db):
+    return [{**p, "qty": stock(db, p["id"])}
+            for p in _rows(db.execute("SELECT * FROM products ORDER BY sku"))]
+
+
+def ship(db, quote_id):
+    """成交出庫：所有品項都夠才扣庫存並改成「成交」，任何一項不足就全部不動。"""
+    with db:
+        db.execute("BEGIN IMMEDIATE")  # 先鎖住，避免同一張單被出兩次
+        quote = get_quote(db, quote_id)
+        if quote["status"] in ("成交", "未成交"):
+            raise ValueError("這張報價已經結案")
+        for item in quote["items"]:
+            product_id = db.execute("SELECT id FROM products WHERE sku = ?", (item["sku"],)).fetchone()[0]
+            have = stock(db, product_id)
+            if have < item["qty"]:
+                raise ValueError(f"{item['name']} 庫存不足：需要 {item['qty']}，只有 {have}")
+            db.execute("INSERT INTO movements (product_id, change, reason, created_at) VALUES (?,?,?,?)",
+                       (product_id, -item["qty"], f"報價單 Q{quote_id:04d} 出貨", date.today().isoformat()))
+        db.execute("UPDATE quotes SET status = '成交' WHERE id = ?", (quote_id,))
+
+
 def seed(db):
     """虛構範例資料。"""
     if db.execute("SELECT 1 FROM products").fetchone():
@@ -196,4 +239,7 @@ def seed(db):
         ("SV-T1", "入門直立伺服器", "伺服器", "Xeon 16GB 2TB", 42000, 35500),
         ("SV-R1", "1U 機架伺服器", "伺服器", "Xeon 32GB 4TB RAID", 78000, 66000),
     ]:
-        add_product(db, *row)
+        product_id = add_product(db, *row)
+        stock_in(db, product_id, 10, "期初庫存（虛構資料）")
+        with db:
+            db.execute("UPDATE products SET safety_stock = 3 WHERE id = ?", (product_id,))
