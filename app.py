@@ -10,7 +10,7 @@ db = qt.connect()
 qt.seed(db)
 
 st.title("客戶需求與報價工具")
-page = st.sidebar.radio("步驟", ["1 記錄需求", "2 篩選產品與報價", "3 報價單與跟進", "4 庫存"])
+page = st.sidebar.radio("步驟", ["1 記錄需求", "2 篩選產品與報價", "3 報價單與跟進", "4 庫存", "5 業績總覽"])
 if "msg" in st.session_state:
     st.success(st.session_state.pop("msg"))
 
@@ -91,6 +91,23 @@ elif page == "4 庫存":
             qt.stock_in(db, pid, int(qty))
             done("已入庫")
 
+elif page == "5 業績總覽":
+    s = qt.summary(db)
+    a, b, c = st.columns(3)
+    a.metric("成交率", "尚無資料" if s["win_rate"] is None else f"{s['win_rate']:.0%}")
+    b.metric("成交金額（未稅）", f"${s['revenue']:,}")
+    c.metric("毛利", f"${s['profit']:,}")
+    st.caption("成交率 = 成交 ÷（成交＋未成交），還在進行中的報價不列入。")
+    st.subheader("報價狀態")
+    st.bar_chart([{"狀態": k, "張數": v} for k, v in s["counts"].items()],
+                 x="狀態", y="張數", horizontal=True, sort=False)
+    st.subheader("未成交原因")
+    if s["counts"]["未成交"]:
+        st.dataframe([{"原因": k, "張數": v} for k, v in s["lost_reasons"].items() if v],
+                     hide_index=True, width="stretch")
+    else:
+        st.info("目前沒有未成交的報價")
+
 else:
     for d in qt.due_followups(db, date.today().isoformat()):
         st.warning(f"該跟進了：Q{d['quote_id']:04d} {d['customer']}（{d['next_date']}）{d['note']}")
@@ -98,16 +115,20 @@ else:
     if not quotes:
         st.info("還沒有報價單")
         st.stop()
-    qid = st.selectbox("選擇報價單", list(quotes), format_func=lambda i:
-                       f"Q{i:04d} {quotes[i]['customer']}（{quotes[i]['status']}）")
+    # 選單文字不放狀態：文字一變，Streamlit 會跳回第一張報價單
+    qid = st.selectbox("選擇報價單", list(quotes), format_func=lambda i: f"Q{i:04d} {quotes[i]['customer']}")
     q = quotes[qid]
     st.dataframe([{"品名": i["name"], "單價": i["price"], "數量": i["qty"]} for i in q["items"]],
                  hide_index=True, width="stretch")
     st.write(f"折扣 {q['discount']}%｜未稅 ${q['subtotal']:,}｜稅 ${q['tax']:,}｜**含稅 ${q['total']:,}**")
-    st.download_button("下載給客戶的報價單 (CSV)", qt.customer_csv(q).encode("utf-8-sig"),
-                       f"Q{qid:04d}.csv", "text/csv")
+    st.caption(f"狀態 {q['status']}｜報價日期 {q['created_at']}｜有效期限 {qt.valid_until(q)}")
+    left, right = st.columns(2)
+    left.download_button("下載給客戶的報價單 (Excel)", qt.customer_xlsx(q), f"Q{qid:04d}.xlsx",
+                         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary")
+    right.download_button("下載 CSV", qt.customer_csv(q).encode("utf-8-sig"), f"Q{qid:04d}.csv", "text/csv")
     if q["status"] in ("成交", "未成交"):
-        st.info(f"這張報價已結案：{q['status']}")
+        reason = f"（原因：{q['lost_reason']}）" if q["lost_reason"] else ""
+        st.info(f"這張報價已結案：{q['status']}{reason}")
         st.stop()
     if st.button("客戶下單：成交並出庫"):
         try:
@@ -115,15 +136,20 @@ else:
             done("已成交，庫存已扣除")
         except ValueError as e:
             st.error(str(e))
+    # 狀態放在表單外面，選了「未成交」才能馬上換成原因欄位
+    status = st.selectbox("跟進後的狀態", qt.FOLLOWUP_STATUSES, key=f"status{qid}")
     with st.form("follow", clear_on_submit=True):
         note = st.text_input("這次聯絡的內容")
-        status = st.selectbox("狀態", qt.FOLLOWUP_STATUSES)
-        next_date = st.date_input("下次跟進日", date.today() + timedelta(days=7))
+        next_date = reason = None
+        if status == "未成交":
+            reason = st.selectbox("未成交原因（必選）", qt.LOST_REASONS, index=None, placeholder="請選擇")
+        else:
+            next_date = st.date_input("下次跟進日", date.today() + timedelta(days=7)).isoformat()
         if st.form_submit_button("新增跟進紀錄"):
             try:
-                qt.add_followup(db, qid, note, status, next_date.isoformat())
+                qt.add_followup(db, qid, note, status, next_date, reason)
                 done("已記錄")
             except ValueError as e:
                 st.error(str(e))
     for f in qt.followups(db, qid):
-        st.write(f"- {f['created_at']}｜{f['note']}｜下次 {f['next_date']}")
+        st.write(f"- {f['created_at']}｜{f['note']}" + (f"｜下次 {f['next_date']}" if f["next_date"] else ""))

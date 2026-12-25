@@ -1,10 +1,16 @@
 """客戶需求與報價的核心邏輯。金額一律用整數（新台幣元）。"""
+import io
 import sqlite3
-from datetime import date
+from datetime import date, timedelta
+
+import xlsxwriter
 
 TAX_RATE = 5  # 營業稅 %
 MAX_DISCOUNT = 30  # 折扣上限 %
+VALID_DAYS = 30  # 報價有效天數
 FOLLOWUP_STATUSES = ["追蹤中", "未成交"]  # 「成交」只能透過 ship()，才會扣庫存
+ALL_STATUSES = ["已報價", "追蹤中", "成交", "未成交"]
+LOST_REASONS = ["價格", "規格不符", "交期", "其他"]
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS products (
@@ -25,7 +31,8 @@ CREATE TABLE IF NOT EXISTS needs (
 );
 CREATE TABLE IF NOT EXISTS quotes (
     id INTEGER PRIMARY KEY, need_id INTEGER NOT NULL REFERENCES needs(id),
-    discount INTEGER NOT NULL, status TEXT NOT NULL DEFAULT '已報價', created_at TEXT NOT NULL
+    discount INTEGER NOT NULL, status TEXT NOT NULL DEFAULT '已報價', created_at TEXT NOT NULL,
+    lost_reason TEXT                  -- 只有「未成交」才會填
 );
 -- 明細存「報價當時」的品名和價格，之後改產品價格，舊報價不會跟著變
 CREATE TABLE IF NOT EXISTS quote_items (
@@ -45,6 +52,9 @@ def connect(path="quote.db"):
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys = ON")
     db.executescript(SCHEMA)
+    # 舊版資料庫沒有這個欄位，自動補上，原本的資料不受影響
+    if "lost_reason" not in [c["name"] for c in db.execute("PRAGMA table_info(quotes)")]:
+        db.execute("ALTER TABLE quotes ADD COLUMN lost_reason TEXT")
     return db
 
 
@@ -141,6 +151,83 @@ def list_quotes(db):
     return [get_quote(db, r[0]) for r in db.execute("SELECT id FROM quotes ORDER BY id DESC").fetchall()]
 
 
+def summary(db):
+    """業績總覽。成交率只算已結案的報價；還沒有結案時是 None，避免除以零。"""
+    quotes = list_quotes(db)
+    won = [q for q in quotes if q["status"] == "成交"]
+    lost = [q for q in quotes if q["status"] == "未成交"]
+    closed = len(won) + len(lost)
+    return {
+        "counts": {s: sum(q["status"] == s for q in quotes) for s in ALL_STATUSES},
+        "win_rate": len(won) / closed if closed else None,
+        "revenue": sum(q["subtotal"] for q in won),
+        "profit": sum(q["profit"] for q in won),
+        "lost_reasons": {r: sum(q["lost_reason"] == r for q in lost) for r in LOST_REASONS},
+    }
+
+
+def valid_until(quote):
+    return (date.fromisoformat(quote["created_at"]) + timedelta(days=VALID_DAYS)).isoformat()
+
+
+def customer_xlsx(quote):
+    """給客戶的 Excel 報價單，回傳檔案內容。同樣不放成本和毛利。
+
+    金額寫成公式，客戶可以自己核對；同時存入算好的結果，預覽時也看得到數字。
+    """
+    out = io.BytesIO()
+    book = xlsxwriter.Workbook(out)
+    sheet = book.add_worksheet("報價單")
+    title = book.add_format({"bold": True, "font_size": 18})
+    bold = book.add_format({"bold": True})
+    head = book.add_format({"bold": True, "bg_color": "#DDEBF7", "border": 1})
+    cell = book.add_format({"border": 1})
+    money = book.add_format({"border": 1, "num_format": "#,##0"})
+    percent = book.add_format({"border": 1, "num_format": '0"%"'})
+    total = book.add_format({"border": 1, "num_format": "#,##0", "bold": True, "bg_color": "#FFF2CC"})
+    sheet.set_column("A:A", 14)
+    sheet.set_column("B:B", 30)
+    sheet.set_column("C:E", 14)
+    sheet.fit_to_pages(1, 0)  # 列印時縮成一頁寬
+
+    # write_string 會把內容當純文字，= 開頭也不會變成公式
+    sheet.write_string("A1", "報價單", title)
+    for row, (name, value) in enumerate([
+            ("報價單號", f"Q{quote['id']:04d}"), ("客戶", quote["customer"]),
+            ("報價日期", quote["created_at"]), ("有效期限", valid_until(quote))], start=3):
+        sheet.write_string(f"A{row}", name, bold)
+        sheet.write_string(f"B{row}", value)
+
+    for col, name in enumerate(["料號", "品名", "單價", "數量", "金額"]):
+        sheet.write_string(7, col, name, head)
+    first = row = 9
+    for i in quote["items"]:
+        sheet.write_string(f"A{row}", i["sku"], cell)
+        sheet.write_string(f"B{row}", i["name"], cell)
+        sheet.write_number(f"C{row}", i["price"], money)
+        sheet.write_number(f"D{row}", i["qty"], money)
+        sheet.write_formula(f"E{row}", f"=C{row}*D{row}", money, i["price"] * i["qty"])
+        row += 1
+
+    gross = sum(i["price"] * i["qty"] for i in quote["items"])
+    g, d, s, t = row, row + 1, row + 2, row + 3  # 小計、折扣、未稅、稅金各在第幾列
+    for name, formula, value, style in [
+            ("小計", f"=SUM(E{first}:E{row - 1})", gross, money),
+            ("折扣", None, quote["discount"], percent),
+            ("未稅金額", f"=ROUND(E{g}*(100-E{d})/100,0)", quote["subtotal"], money),
+            (f"營業稅 {TAX_RATE}%", f"=ROUND(E{s}*{TAX_RATE}/100,0)", quote["tax"], money),
+            ("含稅總額", f"=E{s}+E{t}", quote["total"], total)]:
+        sheet.write_string(f"D{row}", name, bold)
+        if formula:
+            sheet.write_formula(f"E{row}", formula, style, value)
+        else:
+            sheet.write_number(f"E{row}", value, style)
+        row += 1
+    sheet.write_string(f"A{row + 1}", "本報價單為練習專案的虛構範例。")
+    book.close()
+    return out.getvalue()
+
+
 def customer_csv(quote):
     """給客戶的報價單：刻意不放成本和毛利。"""
     lines = [f"報價單 Q{quote['id']:04d},客戶,{_cell(quote['customer'])}",
@@ -159,17 +246,22 @@ def _cell(text):
     return '"' + text.replace('"', '""') + '"'
 
 
-def add_followup(db, quote_id, note, status, next_date=None):
+def add_followup(db, quote_id, note, status, next_date=None, lost_reason=None):
     if not note.strip():
         raise ValueError("跟進內容不能空白")
     if status not in FOLLOWUP_STATUSES:
         raise ValueError("狀態不正確")
-    if get_quote(db, quote_id)["status"] == "成交":
-        raise ValueError("這張報價已經成交出庫")
+    if status == "未成交" and lost_reason not in LOST_REASONS:
+        raise ValueError("未成交一定要選原因")
+    if get_quote(db, quote_id)["status"] in ("成交", "未成交"):
+        raise ValueError("這張報價已經結案")
+    if status != "未成交":
+        lost_reason = None
     with db:
         db.execute("INSERT INTO followups (quote_id, note, next_date, created_at) VALUES (?,?,?,?)",
                    (quote_id, note.strip(), next_date, date.today().isoformat()))
-        db.execute("UPDATE quotes SET status = ? WHERE id = ?", (status, quote_id))
+        db.execute("UPDATE quotes SET status = ?, lost_reason = ? WHERE id = ?",
+                   (status, lost_reason, quote_id))
 
 
 def followups(db, quote_id):
@@ -226,7 +318,7 @@ def ship(db, quote_id):
 
 
 def seed(db):
-    """虛構範例資料。"""
+    """虛構範例資料；已經有產品就不動。"""
     if db.execute("SELECT 1 FROM products").fetchone():
         return
     for row in [
@@ -243,3 +335,21 @@ def seed(db):
         stock_in(db, product_id, 10, "期初庫存（虛構資料）")
         with db:
             db.execute("UPDATE products SET safety_stock = 3 WHERE id = ?", (product_id,))
+    _seed_quotes(db)
+
+
+def _seed_quotes(db):
+    """放幾張虛構報價，讓業績總覽一打開就有內容。"""
+    ids = {p["sku"]: p["id"] for p in stock_list(db)}
+
+    def quote(customer, category, keywords, budget, items, discount=0):
+        need = add_need(db, customer, category, keywords, budget, items[0][1])
+        return create_quote(db, need, [(ids[sku], qty) for sku, qty in items], discount)
+
+    ship(db, quote("虛構科技", "筆電", "i5 16GB", 250000, [("NB-A14", 8)], 5))
+    ship(db, quote("範例商行", "網路設備", "PoE", 60000, [("SW-24P", 2), ("AP-AX", 4)]))
+    lost = quote("示範設計", "筆電", "i7", 130000, [("NB-B15", 3)])
+    add_followup(db, lost, "客戶選了較便宜的方案", "未成交", lost_reason="價格")
+    waiting = quote("測試物流", "伺服器", "Xeon", 50000, [("SV-T1", 1)])
+    add_followup(db, waiting, "等客戶主管確認預算", "追蹤中", date.today().isoformat())
+    quote("樣品教育", "網路設備", "WiFi6", 30000, [("AP-AX", 6)])

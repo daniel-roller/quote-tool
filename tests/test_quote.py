@@ -1,4 +1,8 @@
+import io
+import sqlite3
+
 import pytest
+from openpyxl import load_workbook
 
 import quote as qt
 
@@ -85,7 +89,7 @@ def test_due_list_skips_closed_quotes(db, need):
     qt.add_followup(db, qid, "再聯絡", "追蹤中", "2027-01-10")
     assert qt.due_followups(db, "2027-01-09") == []
     assert len(qt.due_followups(db, "2027-01-10")) == 1
-    qt.add_followup(db, qid, "不買了", "未成交", "2027-01-10")
+    qt.add_followup(db, qid, "不買了", "未成交", "2027-01-10", "價格")
     assert qt.due_followups(db, "2027-01-10") == []
 
 
@@ -108,3 +112,77 @@ def test_ship_is_all_or_nothing(db, need):
         qt.ship(db, qid)
     assert qt.stock(db, 1) == 5
     assert qt.get_quote(db, qid)["status"] == "已報價"
+
+
+def _sheet(quote, results):
+    """results=True 讀算好的結果，False 讀公式。"""
+    return load_workbook(io.BytesIO(qt.customer_xlsx(quote)), data_only=results).active
+
+
+def test_excel_amounts_match_totals(db, need):
+    q = qt.get_quote(db, qt.create_quote(db, need, [(1, 3), (2, 1)], 7))
+    values, formulas = _sheet(q, True), _sheet(q, False)
+    assert [values[f"E{r}"].value for r in range(9, 16)] == [
+        60000, 30000, 90000, 7, q["subtotal"], q["tax"], q["total"]]
+    assert [formulas[f"E{r}"].value for r in range(9, 16)] == [
+        "=C9*D9", "=C10*D10", "=SUM(E9:E10)", 7,
+        "=ROUND(E11*(100-E12)/100,0)", "=ROUND(E13*5/100,0)", "=E13+E14"]
+
+
+def test_excel_hides_cost_and_blocks_formula(db):
+    n = qt.add_need(db, "=1+1", "筆電", "", 100000, 1)
+    sheet = _sheet(qt.get_quote(db, qt.create_quote(db, n, [(1, 1)])), False)
+    assert (sheet["B4"].value, sheet["B4"].data_type) == ("=1+1", "s")  # s 代表純文字
+    text = " ".join(str(c.value) for row in sheet.iter_rows() for c in row)
+    assert "17000" not in text and "毛利" not in text and "成本" not in text
+
+
+def test_valid_until_is_30_days_later():
+    assert qt.valid_until({"created_at": "2026-12-25"}) == "2027-01-24"
+
+
+def test_summary_without_closed_quotes(db, need):
+    qt.create_quote(db, need, [(1, 1)])
+    assert qt.summary(db)["win_rate"] is None
+
+
+def test_summary_counts_only_won_money(db, need):
+    qt.stock_in(db, 1, 5)
+    won, lost, _open = [qt.create_quote(db, need, [(1, 1)]) for _ in range(3)]
+    qt.ship(db, won)
+    qt.add_followup(db, lost, "太貴", "未成交", lost_reason="價格")
+    s = qt.summary(db)
+    assert (s["win_rate"], s["revenue"], s["profit"]) == (0.5, 20000, 3000)
+    assert s["counts"] == {"已報價": 1, "追蹤中": 0, "成交": 1, "未成交": 1}
+    assert s["lost_reasons"]["價格"] == 1
+
+
+def test_lost_quote_needs_reason_and_stays_closed(db, need):
+    qid = qt.create_quote(db, need, [(1, 1)])
+    with pytest.raises(ValueError):
+        qt.add_followup(db, qid, "不買了", "未成交")
+    assert qt.get_quote(db, qid)["status"] == "已報價"
+    qt.add_followup(db, qid, "不買了", "未成交", lost_reason="交期")
+    with pytest.raises(ValueError):
+        qt.add_followup(db, qid, "又想買了", "追蹤中")
+
+
+def test_old_database_is_upgraded(tmp_path):
+    path = tmp_path / "old.db"
+    old = sqlite3.connect(path)
+    old.executescript("""
+        CREATE TABLE quotes (id INTEGER PRIMARY KEY, need_id INTEGER NOT NULL,
+            discount INTEGER NOT NULL, status TEXT NOT NULL DEFAULT '已報價', created_at TEXT NOT NULL);
+        INSERT INTO quotes VALUES (1, 1, 5, '追蹤中', '2026-12-01');
+    """)
+    old.close()
+    row = qt.connect(path).execute("SELECT * FROM quotes").fetchone()
+    assert (row["status"], row["discount"], row["lost_reason"]) == ("追蹤中", 5, None)
+
+
+def test_seed_gives_demo_data_once(db):
+    fresh = qt.connect(":memory:")
+    qt.seed(fresh)
+    qt.seed(fresh)
+    s = qt.summary(fresh)
+    assert s["counts"] == {"已報價": 1, "追蹤中": 1, "成交": 2, "未成交": 1}
